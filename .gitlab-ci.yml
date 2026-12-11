@@ -85,33 +85,71 @@ unit-test:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
 # =============================================================================
-# E2E TESTS (Parallel Matrix)
+# E2E TESTS (Parallel Matrix — rootless BuildKit image build + unprivileged run)
 # =============================================================================
+
+.e2e-build-base: &e2e-build-base
+  stage: test
+  image:
+    name: docker.io/moby/buildkit:v0.35.1-rootless@sha256:7d02292556e66feea6d2d89b7ec143503b57e4f59a4efc6b7ece8547e4d3e5be
+    entrypoint: [""]
+  cache: []
+  before_script:
+    - export DOCKER_CONFIG="${CI_PROJECT_DIR}/.docker"
+    - mkdir -p "$DOCKER_CONFIG"
+    - AUTH="$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')"
+    - printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$CI_REGISTRY" "$AUTH" > "$DOCKER_CONFIG/config.json"
+  script:
+    - |
+      set -eu
+      REF="${CI_REGISTRY_IMAGE}/${E2E_IMAGE_PREFIX}-${DISTRO}:${CI_COMMIT_SHA}"
+      CACHE_REF="${CI_REGISTRY_IMAGE}/${E2E_IMAGE_PREFIX}-${DISTRO}:buildcache"
+      echo "Building e2e container for ${DISTRO} -> ${REF}..."
+      buildctl \
+        --addr "$BUILDKIT_HOST" \
+        --tlscacert "$BUILDKIT_TLS_CA_CERT" \
+        --tlscert "$BUILDKIT_TLS_CLIENT_CERT" \
+        --tlskey "$BUILDKIT_TLS_CLIENT_KEY" \
+        build \
+        --frontend dockerfile.v0 \
+        --local "context=${CI_PROJECT_DIR}" \
+        --local "dockerfile=${CI_PROJECT_DIR}/e2e" \
+        --opt filename=Containerfile \
+        --opt "build-arg:DISTRO=${DISTRO}" \
+        --opt platform=linux/amd64 \
+        --import-cache "type=registry,ref=${CACHE_REF}" \
+        --export-cache "type=registry,ref=${CACHE_REF},mode=max" \
+        --output "type=image,\"name=${REF}\",push=true"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+build:e2e:fedora:
+  <<: *e2e-build-base
+  variables:
+    DISTRO: fedora
+
+build:e2e:al2023:
+  <<: *e2e-build-base
+  variables:
+    DISTRO: al2023
+
+build:e2e:debian:
+  <<: *e2e-build-base
+  variables:
+    DISTRO: debian
 
 .e2e-base: &e2e-base
   stage: e2e
-  image: quay.io/podman/stable:latest
-  # Untagged on purpose: aether gitlab-runner-k8s runs untagged jobs with
-  # executor privileged=true (nested podman --privileged / systemd). The old
-  # instance runner tagged `privileged` is stale; do not reintroduce that tag
-  # unless a live runner advertises it again.
-  variables:
-    STORAGE_DRIVER: vfs
-  before_script:
-    - podman info
-    - mkdir -p ${E2E_RESULTS}/${DISTRO}
+  cache: []
   script:
-    - |
-      echo "Building e2e container for ${DISTRO}..."
-      podman build -f e2e/Containerfile \
-        --build-arg DISTRO=${DISTRO} \
-        -t ${E2E_IMAGE_PREFIX}-${DISTRO} .
-    - |
-      echo "Running e2e tests for ${DISTRO}..."
-      ./e2e/run-in-container.sh ${E2E_IMAGE_PREFIX}-${DISTRO} ${E2E_RESULTS}/${DISTRO}
+    - mkdir -p "${E2E_RESULTS}/${DISTRO}"
+    - /app/e2e/run-e2e-test.sh
   after_script:
+    - mkdir -p "${E2E_RESULTS}/${DISTRO}"
     - |
-      if [ -f "${E2E_RESULTS}/${DISTRO}/logs.json" ]; then
+      if [ -f /test-results/logs.json ]; then
+        cp /test-results/logs.json "${E2E_RESULTS}/${DISTRO}/logs.json"
         echo "Log records captured:"
         jq -s '[.[].resourceLogs[]?.scopeLogs[]?.logRecords[]?] | length' \
           "${E2E_RESULTS}/${DISTRO}/logs.json" || echo "N/A"
@@ -127,16 +165,28 @@ unit-test:
 
 e2e:fedora:
   <<: *e2e-base
+  needs: [build:e2e:fedora]
+  image:
+    name: ${CI_REGISTRY_IMAGE}/${E2E_IMAGE_PREFIX}-fedora:${CI_COMMIT_SHA}
+    entrypoint: [""]
   variables:
     DISTRO: fedora
 
 e2e:al2023:
   <<: *e2e-base
+  needs: [build:e2e:al2023]
+  image:
+    name: ${CI_REGISTRY_IMAGE}/${E2E_IMAGE_PREFIX}-al2023:${CI_COMMIT_SHA}
+    entrypoint: [""]
   variables:
     DISTRO: al2023
 
 e2e:debian:
   <<: *e2e-base
+  needs: [build:e2e:debian]
+  image:
+    name: ${CI_REGISTRY_IMAGE}/${E2E_IMAGE_PREFIX}-debian:${CI_COMMIT_SHA}
+    entrypoint: [""]
   variables:
     DISTRO: debian
 

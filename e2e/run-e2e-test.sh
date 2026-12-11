@@ -29,11 +29,69 @@ echo "=========================================="
 echo ""
 echo "=== Phase 1: One-shot forwarding ==="
 
-# Wait for services to be ready
-echo "[phase1] Waiting for services to start..."
-sleep 3
+JR=$(command -v systemd-journal-remote || echo /lib/systemd/systemd-journal-remote)
+[ -x "$JR" ] || JR=/usr/lib/systemd/systemd-journal-remote
+GW=/lib/systemd/systemd-journal-gatewayd
+[ -x "$GW" ] || GW=/usr/lib/systemd/systemd-journal-gatewayd
 
-# Check journal-gatewayd is responding (socket-activated via systemd)
+BOOT_ID=$(tr -d '-' </proc/sys/kernel/random/boot_id)
+mkdir -p /test-results /var/lib/otel-journal-gatewayd-forwarder
+rm -f "$LOGS_FILE" /var/lib/otel-journal-gatewayd-forwarder/*.cursor
+
+BG_PIDS=()
+cleanup_bg() {
+    for pid in "${BG_PIDS[@]}"; do
+        kill "$pid" 2>/dev/null || true
+    done
+    pkill -f "systemd-socket-activate.*19531" 2>/dev/null || true
+    pkill -f "systemd-journal-gatewayd.*19531" 2>/dev/null || true
+    pkill -f "systemd-socket-activate.*19532" 2>/dev/null || true
+    pkill -f "systemd-journal-gatewayd.*19532" 2>/dev/null || true
+    pkill -f "python3.*/tmp/ojgf-cont-sink" 2>/dev/null || true
+}
+trap cleanup_bg EXIT
+
+if [ -d /run/systemd/system ]; then
+    # PID-1 systemd mode (e.g. local run-in-container.sh)
+    echo "[phase1] Waiting for systemd services to start..."
+    sleep 3
+else
+    # Unprivileged standalone mode (no PID-1 systemd required):
+    # start real otelcol and socket-activated distro systemd-journal-gatewayd
+    # serving a real binary journal populated from test-log-generator.sh.
+    echo "[phase1] Unprivileged mode (no PID-1 systemd): starting otelcol and socket-activated gatewayd..."
+    PHASE1_JOURNAL_DIR="/tmp/ojgf-phase1-journal"
+    rm -rf "$PHASE1_JOURNAL_DIR"
+    mkdir -p "$PHASE1_JOURNAL_DIR"
+
+    PHASE1_START_US=$(( $(date +%s%N) / 1000 ))
+    HOST_NAME=$(uname -n)
+    (
+        idx=0
+        while IFS= read -r line; do
+            idx=$((idx + 1))
+            prio=6
+            case "$line" in
+                *"ERROR:"*) prio=3 ;;
+                *"WARNING:"*) prio=4 ;;
+                *"DEBUG:"*) prio=7 ;;
+            esac
+            rt=$((PHASE1_START_US + idx * 1000))
+            mt=$((500000 + idx * 100000))
+            printf '__REALTIME_TIMESTAMP=%s\n__MONOTONIC_TIMESTAMP=%s\n_BOOT_ID=%s\n_HOSTNAME=%s\n_SYSTEMD_UNIT=test-log-generator.service\nSYSLOG_IDENTIFIER=test-log-generator\nPRIORITY=%s\nMESSAGE=%s\n\n' \
+                "$rt" "$mt" "$BOOT_ID" "$HOST_NAME" "$prio" "$line"
+        done < <(timeout 6 "$E2E_DIR/test-log-generator.sh" 2>&1 || true)
+    ) | "$JR" --split-mode=none -o "$PHASE1_JOURNAL_DIR/system.journal" - 2>/dev/null
+
+    systemd-socket-activate -l 19531 "$GW" -D "$PHASE1_JOURNAL_DIR" >/tmp/phase1-gatewayd.log 2>&1 &
+    BG_PIDS+=($!)
+
+    /usr/local/bin/otelcol --config="$E2E_DIR/otel-collector-config.yaml" >/tmp/phase1-otelcol.log 2>&1 &
+    BG_PIDS+=($!)
+    sleep 1
+fi
+
+# Check journal-gatewayd is responding (socket-activated via systemd or systemd-socket-activate)
 echo "[phase1] Checking journal-gatewayd on port 19531..."
 for i in $(seq 1 30); do
     RESP=$(curl -sf "http://127.0.0.1:19531/entries?boot" -H "Accept: application/json" -H "Range: entries=:1" 2>/dev/null || echo "")
@@ -44,9 +102,13 @@ for i in $(seq 1 30); do
     if [ "$i" -eq 30 ]; then
         echo "[phase1] FAIL: journal-gatewayd not responding after 30 attempts"
         echo "[phase1] Last response: $RESP"
-        systemctl status systemd-journal-gatewayd.socket || true
-        systemctl status systemd-journal-gatewayd.service || true
-        ss -tlnp | grep 19531 || echo "Port 19531 not listening"
+        if [ -d /run/systemd/system ]; then
+            systemctl status systemd-journal-gatewayd.socket || true
+            systemctl status systemd-journal-gatewayd.service || true
+        else
+            cat /tmp/phase1-gatewayd.log 2>/dev/null || true
+        fi
+        ss -tlnp 2>/dev/null | grep 19531 || echo "Port 19531 not listening"
         exit 1
     fi
     echo "[phase1] Waiting for gatewayd... ($i/30)"
@@ -64,16 +126,22 @@ for i in $(seq 1 20); do
     fi
     if [ "$i" -eq 20 ]; then
         echo "[phase1] FAIL: otel-collector not responding"
-        systemctl status otel-collector.service || true
+        if [ -d /run/systemd/system ]; then
+            systemctl status otel-collector.service || true
+        else
+            cat /tmp/phase1-otelcol.log 2>/dev/null || true
+        fi
         exit 1
     fi
     echo "[phase1] Waiting for otel-collector... ($i/20)"
     sleep 1
 done
 
-# Let the log generator create some entries
-echo "[phase1] Waiting for test logs to be generated..."
-sleep 5
+# Let the log generator create some entries (in systemd mode)
+if [ -d /run/systemd/system ]; then
+    echo "[phase1] Waiting for test logs to be generated..."
+    sleep 5
+fi
 
 # Show some journal entries for debugging
 echo "[phase1] Sample journal entries from gatewayd:"
@@ -151,11 +219,6 @@ echo "=== Phase 2: Continuation (cursor, drain, restart) ==="
 GW_PORT=19532
 SINK_PORT=4319
 
-JR=$(command -v systemd-journal-remote || echo /lib/systemd/systemd-journal-remote)
-GW=/lib/systemd/systemd-journal-gatewayd
-[ -x "$GW" ] || GW=/usr/lib/systemd/systemd-journal-gatewayd
-
-BOOT_ID=$(tr -d '-' </proc/sys/kernel/random/boot_id)
 CONT_JOURNAL_DIR="/tmp/ojgf-cont-journal"
 CONT_CURSOR_DIR="/tmp/ojgf-cont-cursors"
 CONT_SINK_DIR="/tmp/ojgf-cont-sink"

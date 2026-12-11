@@ -1,16 +1,19 @@
+# syntax=docker/dockerfile:1.7
 # E2E Test Container
 # Fully self-contained environment with:
-# - systemd + journald (log source)
+# - systemd + journald / systemd-journal-remote (log source)
 # - systemd-journal-gatewayd (HTTP API for journal)
 # - OpenTelemetry Collector (real OTLP receiver -> file)
 # - The forwarder binary
 #
-# Build with:
-#   podman build -f e2e/Containerfile --build-arg DISTRO=fedora -t e2e-fedora .
-#   podman build -f e2e/Containerfile --build-arg DISTRO=al2023 -t e2e-al2023 .
-#   podman build -f e2e/Containerfile --build-arg DISTRO=debian -t e2e-debian .
+# Build with BuildKit:
+#   buildctl build --frontend dockerfile.v0 --local context=. --local dockerfile=e2e \
+#     --opt filename=Containerfile --opt build-arg:DISTRO=fedora ...
 #
-# Run with: podman run --rm --privileged <image>
+# Run unprivileged (CI):
+#   /app/e2e/run-e2e-test.sh
+# Run locally with PID-1 systemd:
+#   podman run --rm --privileged <image>
 
 ARG DISTRO=fedora
 
@@ -51,9 +54,11 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
 # Build the forwarder in release mode
-RUN cargo build --release && \
-    cp target/release/otel-journal-gatewayd-forwarder /usr/local/bin/ && \
-    cargo clean
+RUN --mount=type=cache,id=ojgf-cargo-registry-${DISTRO},target=/root/.cargo/registry,sharing=locked \
+    --mount=type=cache,id=ojgf-cargo-git-${DISTRO},target=/root/.cargo/git,sharing=locked \
+    --mount=type=cache,id=ojgf-cargo-target-${DISTRO},target=/app/target,sharing=locked \
+    cargo build --release && \
+    cp target/release/otel-journal-gatewayd-forwarder /usr/local/bin/
 
 # Copy e2e test files
 COPY e2e/*.sh e2e/*.toml e2e/*.yaml e2e/*.service e2e/*.py /app/e2e/
